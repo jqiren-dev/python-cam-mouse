@@ -119,12 +119,10 @@ python main.py
 
 ## Modello MediaPipe
 
-Il programma cerca il modello `hand_landmarker.task` nella directory corrente. Se il file non è presente, `main.py` prova a scaricarlo automaticamente dal repository ufficiale dei modelli MediaPipe.
+Il programma usa il modello `hand_landmarker.task` accanto a `main.py`, indipendentemente dalla directory corrente. Non scarica file all'avvio.
 
-Perciò:
-
-- mantieni `hand_landmarker.task` accanto a `main.py`, oppure
-- assicurati che il computer abbia una connessione Internet al primo avvio, così il download automatico può essere completato.
+Per usare una copia esterna: `python main.py --model /percorso/hand_landmarker.task`.
+Per provenienza, checksum e termini consulta [la nota sul modello](MODEL.md).
 
 ## Struttura del progetto
 
@@ -132,7 +130,7 @@ Perciò:
 .
 ├── main.py                         # Logica di tracking, gesti e mouse virtuale
 ├── hand_landmarker.task            # Modello MediaPipe Hand Landmarker
-├── shell(20261208-065005).nix       # Ambiente di sviluppo Nix
+├── shell.nix                       # Ambiente di sviluppo Nix
 └── README.md                        # Documentazione del progetto
 ```
 
@@ -152,11 +150,13 @@ La webcam viene aperta usando l'indice `0` (`VideoStream(src=0)`). Se il disposi
 
 ## Risoluzione dei problemi
 
+Per verificare la gestione della webcam e il rilascio del pulsante senza hardware, esegui `python -m unittest discover -s tests -v` dalla radice del progetto.
+
 **La webcam non mostra immagini**  
 Verifica che sia collegata, che il sistema consenta l'accesso alla fotocamera e che nessun'altra applicazione la stia usando. Se necessario, prova un indice diverso da `0` in `VideoStream(src=0)`.
 
 **Il programma non trova il modello**  
-Controlla che `hand_landmarker.task` sia nella directory da cui esegui `main.py`. Se manca, verifica la connessione Internet per consentire il download automatico.
+Ripristina `hand_landmarker.task` accanto a `main.py` dalla copia del progetto.
 
 **La finestra grafica non si apre su Linux**  
 Verifica di essere in una sessione desktop e che siano disponibili le librerie grafiche richieste da OpenCV, Qt e Tk. La configurazione Nix inclusa aggiunge diverse librerie X11 e Tk.
@@ -167,9 +167,11 @@ Controlla che la sessione grafica e il sistema operativo consentano l'invio di e
 ## Note
 
 - La webcam viene elaborata localmente dall'applicazione. Il codice non implementa registrazione o trasmissione del flusso video.
-- La connessione Internet viene usata dal programma per scaricare il modello soltanto quando `hand_landmarker.task` non è già presente.
+- Dopo aver installato le dipendenze, l'applicazione funziona senza connessione Internet.
 - Le prestazioni effettive dipendono da webcam, computer, driver e ambiente grafico.
 
 ## Licenza
 
 Non è indicata una licenza nei file forniti. Prima di pubblicare il repository, aggiungi un file `LICENSE` e scegli la licenza che desideri applicare al progetto.
+
+Il modello MediaPipe è un artefatto di terzi con [licenza separata](MODEL.md).

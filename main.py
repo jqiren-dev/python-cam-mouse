@@ -1,3 +1,4 @@
+import argparse
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
@@ -8,50 +9,59 @@ from mediapipe.tasks.python import vision #type:ignore
 import numpy as np #type:ignore
 import time
 import threading
-import urllib.request
+from pathlib import Path
 from pynput.mouse import Controller, Button #type:ignore
 
-# Download automatico del modello standard HandLandmarker se assente
-MODEL_PATH = "hand_landmarker.task"
-if not os.path.exists(MODEL_PATH):
-    print("Scaricamento del modello MediaPipe Hand Landmarker (~12MB)...")
-    try:
-        urllib.request.urlretrieve(
-            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
-            MODEL_PATH
-        )
-        print("Download completato!")
-    except Exception as e:
-        print(f"Errore durante il download del modello: {e}")
+MODEL_PATH = Path(__file__).resolve().with_name("hand_landmarker.task")
+CAMERA_TIMEOUT = 5
 
 
 class VideoStream:
-    """Cattura i fotogrammi in un thread separato per azzerare i blocchi e massimizzare gli FPS"""   
+    """Cattura i fotogrammi in un thread separato."""
     def __init__(self, src=0, width=640, height=360):
         self.stream = cv2.VideoCapture(src)
         self.stream.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self.stream.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         self.stream.set(cv2.CAP_PROP_FPS, 60)
-        self.grabbed, self.frame = self.stream.read()
-        self.stopped = False
+        if not self.stream.isOpened():
+            self.stream.release()
+            raise RuntimeError(f"Impossibile aprire la webcam {src}")
+        self.frame = None
+        self.error = None
+        self.ready = threading.Event()
+        self.stopped = threading.Event()
+        # A driver stuck in read() must not keep the application alive on exit.
+        self.thread = threading.Thread(target=self.update, daemon=True)
 
     def start(self):
-        threading.Thread(target=self.update, args=(), daemon=True).start()
+        self.thread.start()
         return self
 
     def update(self):
-        while not self.stopped:
-            if not self.grabbed:
-                self.stop()
-            else:
-                self.grabbed, self.frame = self.stream.read()
+        try:
+            while not self.stopped.is_set():
+                grabbed, frame = self.stream.read()
+                self.frame = frame if grabbed else None
+                self.ready.set()
+                if not grabbed:
+                    break
+        except Exception as error:
+            self.error = error
+        finally:
+            self.frame = None
+            self.ready.set()
+            self.stream.release()
 
     def read(self):
+        if self.error is not None:
+            raise RuntimeError("Errore di lettura della webcam") from self.error
         return self.frame
 
     def stop(self):
-        self.stopped = True
-        self.stream.release()
+        self.stopped.set()
+        self.thread.join(timeout=CAMERA_TIMEOUT)
+        if self.thread.is_alive():
+            raise RuntimeError("Il driver della webcam non risponde alla chiusura")
 
 
 class Config:
@@ -72,6 +82,7 @@ class VirtualMouse:
             root.withdraw()
             self.screen_w = root.winfo_screenwidth()
             self.screen_h = root.winfo_screenheight()
+            root.destroy()
         except Exception:
             self.screen_w, self.screen_h = 1920, 1080
         
@@ -88,6 +99,13 @@ class VirtualMouse:
         # Variabili per il sistema di Scroll a Joystick
         self.scroll_anchor_y = None
         self.scroll_cooldown = 0
+
+    def reset_actions(self):
+        if self.is_clicking:
+            self.mouse_ctrl.release(Button.left)
+            self.is_clicking = False
+        self.is_right_clicking = False
+        self.scroll_anchor_y = None
 
     def update_movement(self, index_tip_norm, enabled=True):
         """Gestito esclusivamente dalla mano FISICA DESTRA"""
@@ -142,19 +160,12 @@ class VirtualMouse:
         # 1. LOGICA CLICK SINISTRO E DRAG (Pollice + Indice)
         if pinch_dist_left < 0.085:
             if not self.is_clicking:
-                try:
-                    self.mouse_ctrl.press(Button.left)
-                except Exception:
-                    pass
+                self.mouse_ctrl.press(Button.left)
                 self.is_clicking = True
             action_status = "HOLDING / DRAG"
-        else:
-            if self.is_clicking:
-                try:
-                    self.mouse_ctrl.release(Button.left)
-                except Exception:
-                    pass
-                self.is_clicking = False
+        elif self.is_clicking:
+            self.mouse_ctrl.release(Button.left)
+            self.is_clicking = False
 
         # 2. LOGICA CLICK DESTRO (Pollice + Medio)
         if pinch_dist_right < 0.085:
@@ -204,8 +215,11 @@ class VirtualMouse:
 
 
 class AdvancedSystem:
-    def __init__(self):
-        base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
+    def __init__(self, model_path=MODEL_PATH):
+        if not model_path.is_file():
+            raise FileNotFoundError(f"Modello MediaPipe mancante: {model_path}. Vedi README.md.")
+        self.mouse = VirtualMouse()
+        base_options = python.BaseOptions(model_asset_path=str(model_path))
         options = vision.HandLandmarkerOptions(
             base_options=base_options,
             running_mode=vision.RunningMode.VIDEO,
@@ -215,9 +229,9 @@ class AdvancedSystem:
         )
         self.detector = vision.HandLandmarker.create_from_options(options)
         
-        self.mouse = VirtualMouse()
         self.frame_count = 0
-        self.start_time = time.time()
+        self.start_time = time.monotonic()
+        self.last_timestamp_ms = -1
         self.active_hands_count = 0
         self.mouse_action_status = "INITIALIZING..."
         self.left_hand_status = "IDLE"
@@ -302,7 +316,9 @@ class AdvancedSystem:
         rgb = cv2.cvtColor(output, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         
-        timestamp_ms = int((time.time() - self.start_time) * 1000)
+        elapsed_ms = int((time.monotonic() - self.start_time) * 1000)
+        timestamp_ms = max(self.last_timestamp_ms + 1, elapsed_ms)
+        self.last_timestamp_ms = timestamp_ms
         detection_result = self.detector.detect_for_video(mp_image, timestamp_ms)
 
         stark_cyan = (255, 200, 0)
@@ -318,6 +334,7 @@ class AdvancedSystem:
         right_status = "SEARCHING..."
         left_status = "IDLE"
         physical_right_found = False
+        physical_left_found = False
 
         if detection_result.hand_landmarks and detection_result.handedness:
             for lms, handedness in zip(detection_result.hand_landmarks, detection_result.handedness):
@@ -351,6 +368,7 @@ class AdvancedSystem:
                     cv2.circle(output, idx_pt, 2, cursor_color, -1)
 
                 else:
+                    physical_left_found = True
                     # Azioni Mano Sinistra
                     left_status = self.mouse.update_actions(lms, Config.MOUSE_ENABLED)
                     
@@ -396,12 +414,18 @@ class AdvancedSystem:
             
         self.left_hand_status = left_status
 
-        uptime = time.time() - self.start_time
+        if not physical_left_found:
+            self.mouse.reset_actions()
+
+        uptime = time.monotonic() - self.start_time
         fps = self.frame_count / uptime if uptime > 0 else 0
         return self._draw_stark_hud(output, fps, uptime)
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Mouse gestuale con MediaPipe")
+    parser.add_argument("--model", type=Path, default=MODEL_PATH, help="Percorso del modello Hand Landmarker")
+    args = parser.parse_args()
     print("=" * 60)
     print("STARK_OS // AGGIORNAMENTO V2.2 (DRAG & DROP)")
     print("MANO FISICA DESTRA: Muove il cursore (Punta dell'indice).")
@@ -413,33 +437,38 @@ def main():
     print("=" * 60)
 
     window_name = "STARK_OS - TURBO HUD"
-    system = AdvancedSystem()
+    system = AdvancedSystem(args.model)
     
-    vs = VideoStream(src=0, width=Config.W, height=Config.H).start()
-    time.sleep(1.0)
-
-    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-
-    while True:
-        frame = vs.read()
-        if frame is None:
-            break
-
-        out_frame = system.process_frame(frame)
-        cv2.imshow(window_name, out_frame)
-
-        key = cv2.waitKey(1) & 0xFF
-        if key in (27, ord('q'), ord('Q')):
-            break
-        elif key in (ord('m'), ord('M')):
-            Config.MOUSE_ENABLED = not Config.MOUSE_ENABLED
-            print(f"Mouse virtuale: {'ATTIVATO' if Config.MOUSE_ENABLED else 'DISATTIVATO'}")
-
-        if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
-            break
-
-    vs.stop()
-    cv2.destroyAllWindows()
+    try:
+        vs = VideoStream(src=0, width=Config.W, height=Config.H).start()
+        try:
+            if not vs.ready.wait(CAMERA_TIMEOUT):
+                raise RuntimeError("La webcam non risponde all'avvio")
+            if vs.read() is None:
+                raise RuntimeError("La webcam non ha prodotto fotogrammi")
+            cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+            while (frame := vs.read()) is not None:
+                cv2.imshow(window_name, system.process_frame(frame))
+                key = cv2.waitKey(1) & 0xFF
+                if key in (27, ord('q'), ord('Q')):
+                    break
+                if key in (ord('m'), ord('M')):
+                    Config.MOUSE_ENABLED = not Config.MOUSE_ENABLED
+                    if not Config.MOUSE_ENABLED:
+                        system.mouse.reset_actions()
+                    print(f"Mouse virtuale: {'ATTIVATO' if Config.MOUSE_ENABLED else 'DISATTIVATO'}")
+                if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+        finally:
+            try:
+                system.mouse.reset_actions()
+            finally:
+                vs.stop()
+    finally:
+        try:
+            system.detector.close()
+        finally:
+            cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
